@@ -57,7 +57,6 @@ import {
   GitBranch,
   AlertTriangle,
   Settings,
-  LockKeyhole,
   Scale
 } from "lucide-react";
 
@@ -95,13 +94,6 @@ interface SearchResult {
 interface AssistantMessage {
   role: "user" | "assistant";
   content: string;
-}
-
-interface AISettings {
-  provider: string;
-  model: string;
-  customUrl: string;
-  apiKey: string;
 }
 
 type MenuName = "koai" | "file" | "search" | null;
@@ -214,11 +206,6 @@ function App() {
 
   const [customApiUrl, setCustomApiUrl] = useState("");
 
-  const [aiUnlocked, setAiUnlocked] = useState(false);
-  const [aiSetupRequired, setAiSetupRequired] = useState(false);
-  const [masterPassword, setMasterPassword] = useState("");
-  const [unlockError, setUnlockError] = useState("");
-
   const [assistantLoading, setAssistantLoading] = useState(false);
 
   const [rootDirectory, setRootDirectory] = useState("");
@@ -248,87 +235,77 @@ function App() {
 
   const isAndroid = /android/i.test(navigator.userAgent);
 
-  const checkAIEncryption = async () => {
+  const [aiConfigured, setAiConfigured] = useState<Record<string, boolean>>({
+    openai: false,
+    anthropic: false,
+    google: false,
+    custom: false,
+  });
+  const [aiHasCredential, setAiHasCredential] = useState(false);
+
+  const checkAICredentials = async () => {
     try {
-      const exists = await invoke<boolean>("has_ai_settings");
-      const unlocked = await invoke<boolean>("is_ai_unlocked");
+      const providers: AIProvider[] = ["openai", "anthropic", "google", "custom"];
+      const configured: Record<string, boolean> = {};
 
-      setAiSetupRequired(!exists);
-      setAiUnlocked(unlocked);
+      for (const p of providers) {
+        const has = await invoke<boolean>("has_ai_credential", { provider: p });
+        configured[p] = has;
+      }
 
-      if (unlocked) {
-        const settings = await invoke<AISettings | null>(
-          "get_ai_settings"
-        );
-
-        if (settings) {
-          setAiProvider(settings.provider as AIProvider);
-          setAiModel(settings.model);
-          setCustomApiUrl(settings.customUrl);
-          setAiApiKey(settings.apiKey);
-        }
+      setAiConfigured(configured);
+      if (aiProvider) {
+        setAiHasCredential(!!configured[aiProvider]);
       }
     } catch (error) {
-      console.error("AI encryption check failed:", error);
-
-      setAiUnlocked(false);
-      setAiApiKey("");
-      setAiModel("");
-      setCustomApiUrl("");
-      setAiProvider("");
-      setUnlockError(normalizeError(error));
+      console.error("AI credential check failed:", error);
     }
   };
 
-  const setupAIMasterPassword = async () => {
-    if (masterPassword.length < 12) {
-      setUnlockError(
-        "Master password must contain at least 12 characters."
-      );
+  const saveAISettings = async () => {
+    if (!aiProvider) {
+      showToast("Select an AI provider");
+      return;
+    }
+
+    if (!aiApiKey.trim()) {
+      showToast("Enter your API key");
       return;
     }
 
     try {
-      setUnlockError("");
-
-      await invoke("setup_master_password", {
-        password: masterPassword,
+      await invoke("save_ai_credential", {
+        provider: aiProvider,
+        apiKey: aiApiKey.trim(),
       });
 
-      setMasterPassword("");
-      setAiUnlocked(true);
-      setAiSetupRequired(false);
+      localStorage.setItem("koai-provider", aiProvider);
+      if (aiModel) {
+        localStorage.setItem(`koai-model-${aiProvider}`, aiModel);
+      }
+      if (aiProvider === "custom" && customApiUrl) {
+        localStorage.setItem("koai-custom-url", customApiUrl);
+      }
 
-      await checkAIEncryption();
-
-      showToast("AI security configured successfully.");
+      setAiApiKey(""); // Clear plaintext key from state immediately after saving
+      await checkAICredentials();
+      showToast("AI credentials saved securely to OS keyring.");
     } catch (error) {
-      setUnlockError(normalizeError(error));
+      showToast(`Could not save AI credentials: ${normalizeError(error)}`);
     }
   };
 
-  const unlockAI = async () => {
+  const deleteAICredential = async (providerToDelete?: AIProvider) => {
+    const target = providerToDelete || aiProvider;
+    if (!target) return;
+
     try {
-      setUnlockError("");
-
-      const settings = await invoke<AISettings>(
-        "unlock_ai_settings",
-        {
-          password: masterPassword,
-        }
-      );
-
-      setAiProvider(settings.provider as AIProvider);
-      setAiModel(settings.model);
-      setCustomApiUrl(settings.customUrl);
-      setAiApiKey(settings.apiKey);
-
-      setMasterPassword("");
-      setAiUnlocked(true);
-
-      showToast("AI unlocked successfully.");
+      await invoke("delete_ai_credential", { provider: target });
+      setAiApiKey("");
+      await checkAICredentials();
+      showToast(`Credential for ${target} deleted successfully.`);
     } catch (error) {
-      setUnlockError(normalizeError(error));
+      showToast(`Could not delete credential: ${normalizeError(error)}`);
     }
   };
 
@@ -1573,12 +1550,6 @@ function App() {
       return;
     }
 
-    if (!aiApiKey.trim()) {
-      showToast("Configure your API key first");
-      setSettingsView("ai");
-      return;
-    }
-
     const userMessage: AssistantMessage = {
       role: "user",
       content: message,
@@ -1598,7 +1569,6 @@ function App() {
         "ai_chat",
         {
           provider: aiProvider,
-          apiKey: aiApiKey,
           model: aiModel || null,
           customUrl: aiProvider === "custom"
             ? customApiUrl
@@ -1649,48 +1619,6 @@ function App() {
       await invoke("stop_ai_generation");
     } catch {
       setAssistantLoading(false);
-    }
-  };
-
-  const lockAI = async () => {
-    try {
-      await invoke("lock_ai_settings");
-
-      setAiUnlocked(false);
-      setAiApiKey("");
-      setAiModel("");
-      setCustomApiUrl("");
-      setAiProvider("");
-      setMasterPassword("");
-    } catch (error) {
-      console.error("AI locking failed:", error);
-    }
-  };
-
-  const saveAISettings = async () => {
-    if (!aiProvider) {
-      showToast("Select an AI provider");
-      return;
-    }
-
-    if (!aiApiKey.trim()) {
-      showToast("Enter your API key");
-      return;
-    }
-
-    try {
-      await invoke("save_ai_settings", {
-        provider: aiProvider,
-        apiKey: aiApiKey.trim(),
-        model: aiModel || null,
-        customUrl: customApiUrl || null,
-      });
-
-      showToast("AI settings saved securely");
-    } catch (error) {
-      showToast(
-        `Could not save AI settings: ${normalizeError(error)}`
-      );
     }
   };
 
@@ -2023,8 +1951,20 @@ function App() {
   );
 
   useEffect(() => {
-    void checkAIEncryption();
+    void checkAICredentials();
   }, []);
+
+  useEffect(() => {
+    if (aiProvider) {
+      setAiHasCredential(!!aiConfigured[aiProvider]);
+      const savedModel = localStorage.getItem(`koai-model-${aiProvider}`);
+      if (savedModel) setAiModel(savedModel);
+      if (aiProvider === "custom") {
+        const savedUrl = localStorage.getItem("koai-custom-url");
+        if (savedUrl) setCustomApiUrl(savedUrl);
+      }
+    }
+  }, [aiProvider, aiConfigured]);
 
   useEffect(() => {
     window.addEventListener("keydown", handleKeyboard);
@@ -3035,167 +2975,129 @@ function App() {
 
             {settingsView === "ai" && (
               <div className="settings-page">
-                {!aiUnlocked ? (
-                  <div className="ai-unlock-screen">
-                    <div className="ai-unlock-icon">
-                      <LockKeyhole size={36} />
-                    </div>
+                <h2 className="ai-settings-label">AI Settings</h2>
+                <p className="settings-description">
+                  Configure your AI provider. Credentials are stored securely in your OS credential store.
+                </p>
 
-                    <h2>
-                      {aiSetupRequired ? "Secure Your AI Settings" : "Unlock koai Assistant Settings"}
-                    </h2>
+                <div className="ai-security-status">
+                  <span>OS Secure Credential Storage Active</span>
+                </div>
 
-                    <p>
-                      {aiSetupRequired
-                        ? "Create a master password to encrypt your AI credentials."
-                        : "Enter your master password to access your AI credentials."}
-                    </p>
+                <label className="settings-label">
+                  Toggle navbar button visibility
+                </label>
 
-                    <input
-                      type="password"
-                      value={masterPassword}
-                      onChange={(e) => setMasterPassword(e.target.value)}
-                      placeholder={
-                        aiSetupRequired
-                          ? "Create master password (12+ characters)"
-                          : "Enter master password"
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          if (aiSetupRequired) {
-                            void setupAIMasterPassword();
-                          } else {
-                            void unlockAI();
-                          }
-                        }
-                      }}
-                    />
+                <div className="ai-assistant-enable">
+                  <span>Enable AI Assistant</span>
 
-                    {unlockError && (
-                      <p className="error-message">{unlockError}</p>
-                    )}
+                  <input
+                    type="checkbox"
+                    className="ai-button-enable"
+                    checked={assistantEnabled}
+                    onChange={(event) =>
+                      setAssistantEnabled(event.target.checked)
+                    }
+                  />
+                </div>
 
-                    <button
-                      onClick={() => {
-                        if (aiSetupRequired) {
-                          void setupAIMasterPassword();
-                        } else {
-                          void unlockAI();
-                        }
-                      }}
-                      disabled={masterPassword.length === 0}
-                    >
-                      {aiSetupRequired ? "Create Secure Storage" : "Unlock AI"}
-                    </button>
-                  </div>
-                ) : (
+                <label className="settings-label">
+                  Provider
+                </label>
+
+                <select
+                  className="settings-select"
+                  value={aiProvider}
+                  onChange={(event) => {
+                    const provider = event.target.value as AIProvider | "";
+                    setAiProvider(provider);
+                    localStorage.setItem("koai-provider", provider);
+                  }}
+                >
+                  <option value="">Select provider</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="google">Google</option>
+                  <option value="custom">Custom API</option>
+                </select>
+
+                <label className="settings-label">
+                  Model
+                </label>
+
+                <input
+                  className="settings-input"
+                  type="text"
+                  placeholder="gpt-5.5 / gemini-3.5-flash / claude-sonnet-4-5"
+                  value={aiModel}
+                  onChange={(event) => {
+                    setAiModel(event.target.value);
+                    if (aiProvider) {
+                      localStorage.setItem(`koai-model-${aiProvider}`, event.target.value);
+                    }
+                  }}
+                />
+
+                {aiProvider === "custom" && (
                   <>
-
-                    <h2 className="ai-settings-label">AI Settings</h2>
-                    <p className="settings-description">
-                      Configure your AI provider.
-                    </p>
-
-                    <div className="ai-security-status">
-                      <span>AI settings unlocked</span>
-                      <button onClick={() => void lockAI()}>
-                        Lock AI
-                      </button>
-                    </div>
-
                     <label className="settings-label">
-                      Toggle navbar button visibilty
-                    </label>
-
-                    <div className="ai-assistant-enable">
-                      <span>Enable AI Assistant</span>
-
-                      <input
-                        type="checkbox"
-                        className="ai-button-enable"
-                        checked={assistantEnabled}
-                        onChange={(event) =>
-                          setAssistantEnabled(event.target.checked)
-                        }
-                      />
-                    </div>
-
-                    <label className="settings-label">
-                      Provider
-                    </label>
-
-                    <select
-                      className="settings-select"
-                      value={aiProvider}
-                      onChange={(event) => {
-                        const provider = event.target.value as AIProvider | "";
-                        setAiProvider(provider);
-                        localStorage.setItem("koai-provider", provider);
-                      }}
-                    >
-                      <option value="">Select provider</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="anthropic">Anthropic</option>
-                      <option value="google">Google</option>
-                      <option value="custom">Custom API</option>
-                    </select>
-
-                    <label className="settings-label">
-                      Model
+                      API Endpoint
                     </label>
 
                     <input
                       className="settings-input"
                       type="text"
-                      placeholder="gpt-5.5 / gemini-3.5-flash / claude-sonnet-4-5"
-                      value={aiModel}
-                      onChange={(event) =>
-                        setAiModel(event.target.value)
-                      }
+                      placeholder="https://your-api.com/v1"
+                      value={customApiUrl}
+                      onChange={(event) => {
+                        setCustomApiUrl(event.target.value);
+                        localStorage.setItem("koai-custom-url", event.target.value);
+                      }}
                     />
-
-                    {aiProvider === "custom" && (
-                      <>
-                        <label className="settings-label">
-                          API Endpoint
-                        </label>
-
-                        <input
-                          className="settings-input"
-                          type="text"
-                          placeholder="https://your-api.com/v1"
-                          value={customApiUrl}
-                          onChange={(event) =>
-                            setCustomApiUrl(event.target.value)
-                          }
-                        />
-                      </>
-                    )}
-
-                    <label className="settings-label">
-                      API Key
-                    </label>
-
-                    <input
-                      type="password"
-                      value={aiApiKey}
-                      onChange={(e) => setAiApiKey(e.target.value)}
-                      placeholder="Enter API key"
-                    />
-
-                    <p className="settings-description">
-                      Go to your preferred AI service to generate an API Key for koai
-                    </p>
-
-                    <button
-                      className="settings-action primary"
-                      onClick={() => void saveAISettings()}
-                    >
-                      <Save size={15} />
-                      Save AI Settings
-                    </button>
                   </>
                 )}
+
+                <label className="settings-label">
+                  API Key (stored securely in OS credential store)
+                </label>
+
+                <input
+                  type="password"
+                  value={aiApiKey}
+                  onChange={(e) => setAiApiKey(e.target.value)}
+                  placeholder={aiHasCredential ? "Enter new API key to replace existing" : "Enter API key"}
+                />
+
+                <p className="settings-description">
+                  Go to your preferred AI service to generate an API Key for koai.
+                  <br />
+                  Existing keys are stored securely and never exposed.
+                </p>
+
+                {aiHasCredential && (
+                  <div className="credential-status">
+                    <span className="status-indicator">●</span>
+                    <span>Credential configured for {aiProvider}</span>
+                    <button
+                      className="delete-credential"
+                      onClick={() => {
+                        if (window.confirm(`Delete ${aiProvider} credential? This cannot be undone.`)) {
+                          void deleteAICredential();
+                        }
+                      }}
+                    >
+                      Delete credential
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  className="settings-action primary"
+                  onClick={() => void saveAISettings()}
+                >
+                  <Save size={15} />
+                  Save AI Settings
+                </button>
               </div>
             )}
 
