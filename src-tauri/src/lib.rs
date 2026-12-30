@@ -1,6 +1,6 @@
-
 mod ai;
 mod commands;
+pub mod credential;
 
 #[cfg(not(target_os = "ios"))]
 mod terminal;
@@ -31,41 +31,31 @@ pub fn run() {
         .plugin(tauri_plugin_android_installer::init());
 
     #[cfg(not(target_os = "ios"))]
-    let builder = builder
-        .manage(TerminalState::default())
-        .invoke_handler(tauri::generate_handler![
-            get_android_workspace,
-            ai::ai_chat,
-            ai::setup_master_password,
-            ai::unlock_ai_settings,
-            ai::lock_ai_settings,
-            ai::is_ai_unlocked,
-            ai::has_ai_settings,
-            ai::save_ai_settings,
-            ai::get_ai_settings,
-            read_file,
-            write_file,
-            list_directory,
-            create_entry,
-            rename_entry,
-            delete_entry,
-            parent_directory,
-            terminal::terminal_spawn,
-            terminal::terminal_write,
-            terminal::terminal_resize,
-            terminal::terminal_close
-        ]);
+    let builder =
+        builder
+            .manage(TerminalState::default())
+            .invoke_handler(tauri::generate_handler![
+                get_android_workspace,
+                ai::ai_chat,
+                credential::save_ai_credential,
+                credential::has_ai_credential,
+                credential::delete_ai_credential,
+                read_file,
+                write_file,
+                list_directory,
+                create_entry,
+                rename_entry,
+                delete_entry,
+                parent_directory,
+                terminal::terminal_spawn,
+                terminal::terminal_write,
+                terminal::terminal_resize,
+                terminal::terminal_close
+            ]);
 
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(tauri::generate_handler![
         ai::ai_chat,
-        ai::setup_master_password,
-        ai::unlock_ai_settings,
-        ai::lock_ai_settings,
-        ai::is_ai_unlocked,
-        ai::has_ai_settings,
-        ai::save_ai_settings,
-        ai::get_ai_settings,
         read_file,
         write_file,
         list_directory,
@@ -76,7 +66,6 @@ pub fn run() {
     ]);
 
     builder
-        .manage(ai::AIEncryptionState::default())
         .run(tauri::generate_context!())
         .expect("error while running koai");
 }

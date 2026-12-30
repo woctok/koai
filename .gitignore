@@ -5,3 +5,7 @@ src-tauri/target/
 .env.*
 *.key
 *.key.pub
+
+# Android / Gradle generated files
+src-tauri/gen/android/**/.gradle/
+src-tauri/gen/android/**/build/

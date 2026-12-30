@@ -1,23 +1,7 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
-use argon2::Argon2;
-use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{
-    fs,
-    io::Write,
-    path::PathBuf,
-    sync::Mutex,
-    time::Duration,
-};
-use tauri::{AppHandle, Manager, State};
-use zeroize::Zeroizing;
-
-const AI_SETTINGS_FILE: &str = "ai-settings.enc";
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Duration;
 
 const SYSTEM_PROMPT: &str = r#"
 You are koai, an expert AI coding assistant.
@@ -80,9 +64,10 @@ fn validate_messages(messages: &[ChatMessage]) -> Result<(), String> {
         return Err("Conversation is empty.".into());
     }
 
-    if messages.iter().any(|message| {
-        message.role != "user" && message.role != "assistant"
-    }) {
+    if messages
+        .iter()
+        .any(|message| message.role != "user" && message.role != "assistant")
+    {
         return Err("Invalid conversation message role.".into());
     }
 
@@ -113,10 +98,7 @@ fn extract_openai_text(body: &Value) -> String {
     output
 }
 
-async fn read_api_response(
-    response: reqwest::Response,
-    provider: &str,
-) -> Result<Value, String> {
+async fn read_api_response(response: reqwest::Response, provider: &str) -> Result<Value, String> {
     let status = response.status();
 
     let text = response
@@ -137,10 +119,7 @@ async fn read_api_response(
             .or_else(|| body["message"].as_str())
             .unwrap_or("Unknown API error");
 
-        return Err(format!(
-            "{} API error ({}): {}",
-            provider, status, error
-        ));
+        return Err(format!("{} API error ({}): {}", provider, status, error));
     }
 
     Ok(body)
@@ -374,20 +353,19 @@ async fn custom_chat(
     Ok(output)
 }
 
+/// Retrieves the stored API key for a provider and executes the AI chat.
+///
+/// The API key is retrieved internally from the OS credential store so it
+/// never crosses the IPC boundary to the frontend.
 #[tauri::command]
 pub async fn ai_chat(
     provider: String,
-    api_key: String,
     model: Option<String>,
     custom_url: Option<String>,
     messages: Vec<ChatMessage>,
     context: Option<FileContext>,
 ) -> Result<String, String> {
     let provider = provider.trim().to_lowercase();
-
-    if api_key.trim().is_empty() {
-        return Err("API key is missing.".into());
-    }
 
     validate_messages(&messages)?;
 
@@ -410,36 +388,21 @@ pub async fn ai_chat(
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
+    // Retrieve the API key securely from the OS credential store.
+    let api_key = match crate::credential::get_ai_credential(&provider)? {
+        Some(key) => key,
+        None => {
+            return Err(format!(
+                "No API key configured for provider '{provider}'. Please configure it in AI settings."
+            ));
+        }
+    };
+
     match provider.as_str() {
-        "openai" => {
-            openai_chat(
-                &client,
-                api_key.trim(),
-                &model,
-                &instructions,
-                &messages,
-            )
-            .await
-        }
-        "google" => {
-            google_chat(
-                &client,
-                api_key.trim(),
-                &model,
-                &instructions,
-                &messages,
-            )
-            .await
-        }
+        "openai" => openai_chat(&client, api_key.trim(), &model, &instructions, &messages).await,
+        "google" => google_chat(&client, api_key.trim(), &model, &instructions, &messages).await,
         "anthropic" => {
-            anthropic_chat(
-                &client,
-                api_key.trim(),
-                &model,
-                &instructions,
-                &messages,
-            )
-            .await
+            anthropic_chat(&client, api_key.trim(), &model, &instructions, &messages).await
         }
         "custom" => {
             custom_chat(
@@ -454,331 +417,4 @@ pub async fn ai_chat(
         }
         _ => Err("Unsupported AI provider.".into()),
     }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AISettings {
-    pub provider: String,
-    pub model: String,
-    pub custom_url: String,
-    pub api_key: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptedSettings {
-    salt: Vec<u8>,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
-}
-
-#[derive(Default)]
-pub struct AIEncryptionState {
-    key: Mutex<Option<Zeroizing<[u8; 32]>>>,
-}
-
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("App data directory error: {e}"))?;
-
-    fs::create_dir_all(&directory)
-        .map_err(|e| format!("Could not create settings directory: {e}"))?;
-
-    Ok(directory.join(AI_SETTINGS_FILE))
-}
-
-fn derive_key(
-    password: &str,
-    salt: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, String> {
-    let mut key = Zeroizing::new([0u8; 32]);
-
-    Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut key[..])
-        .map_err(|e| format!("Key derivation failed: {e}"))?;
-
-    Ok(key)
-}
-
-fn encrypt_settings(
-    settings: &AISettings,
-    key: &[u8; 32],
-    salt: Vec<u8>,
-) -> Result<EncryptedSettings, String> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| format!("Encryption initialization failed: {e}"))?;
-
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let plaintext = Zeroizing::new(
-        serde_json::to_vec(settings)
-            .map_err(|e| format!("Settings serialization failed: {e}"))?,
-    );
-
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
-        .map_err(|_| "Settings encryption failed.".to_string())?;
-
-    Ok(EncryptedSettings {
-        salt,
-        nonce: nonce_bytes.to_vec(),
-        ciphertext,
-    })
-}
-
-fn decrypt_settings(
-    encrypted: &EncryptedSettings,
-    key: &[u8; 32],
-) -> Result<AISettings, String> {
-    if encrypted.nonce.len() != 12 {
-        return Err("Invalid encryption nonce.".into());
-    }
-
-    if encrypted.salt.len() != 16 {
-        return Err("Invalid encryption salt.".into());
-    }
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| format!("Decryption initialization failed: {e}"))?;
-
-    let nonce = Nonce::from_slice(&encrypted.nonce);
-
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(nonce, encrypted.ciphertext.as_ref())
-            .map_err(|_| {
-                "Incorrect master password or corrupted settings.".to_string()
-            })?,
-    );
-
-    serde_json::from_slice(&plaintext)
-        .map_err(|e| format!("Settings deserialization failed: {e}"))
-}
-
-fn read_encrypted_settings(
-    app: &AppHandle,
-) -> Result<EncryptedSettings, String> {
-    let path = settings_path(app)?;
-
-    let data = fs::read(path)
-        .map_err(|e| format!("Could not read encrypted settings: {e}"))?;
-
-    serde_json::from_slice(&data)
-        .map_err(|e| format!("Invalid encrypted settings file: {e}"))
-}
-
-fn write_encrypted_settings(
-    app: &AppHandle,
-    encrypted: &EncryptedSettings,
-) -> Result<(), String> {
-    let path = settings_path(app)?;
-
-    let data = serde_json::to_vec(encrypted)
-        .map_err(|e| format!("Settings serialization failed: {e}"))?;
-
-    let temporary_path = path.with_extension("tmp");
-
-    let mut file = fs::File::create(&temporary_path)
-        .map_err(|e| format!("Could not create settings file: {e}"))?;
-
-    file.write_all(&data)
-        .map_err(|e| format!("Could not write settings: {e}"))?;
-
-    file.sync_all()
-        .map_err(|e| format!("Could not sync settings: {e}"))?;
-
-    fs::rename(&temporary_path, &path)
-        .map_err(|e| format!("Could not finalize settings: {e}"))?;
-
-    Ok(())
-}
-
-fn validate_master_password(password: &str) -> Result<(), String> {
-    if password.chars().count() < 12 {
-        return Err(
-            "Master password must contain at least 12 characters.".into(),
-        );
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn has_ai_settings(app: AppHandle) -> Result<bool, String> {
-    let path = settings_path(&app)?;
-    Ok(path.exists())
-}
-
-#[tauri::command]
-pub fn setup_master_password(
-    app: AppHandle,
-    state: State<'_, AIEncryptionState>,
-    password: String,
-) -> Result<(), String> {
-    validate_master_password(&password)?;
-
-    let mut stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    let path = settings_path(&app)?;
-
-    if path.exists() {
-        return Err("Encrypted AI settings already exist.".into());
-    }
-
-    let mut salt = vec![0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-
-    let key = derive_key(&password, &salt)?;
-
-    let encrypted = encrypt_settings(
-        &AISettings::default(),
-        &key,
-        salt,
-    )?;
-
-    write_encrypted_settings(&app, &encrypted)?;
-
-    *stored_key = Some(key);
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn unlock_ai_settings(
-    app: AppHandle,
-    state: State<'_, AIEncryptionState>,
-    password: String,
-) -> Result<AISettings, String> {
-    let encrypted = read_encrypted_settings(&app)?;
-
-    if encrypted.salt.len() != 16 {
-        return Err("Invalid encryption salt.".into());
-    }
-
-    let key = derive_key(&password, &encrypted.salt)?;
-
-    let settings = decrypt_settings(&encrypted, &key)?;
-
-    let mut stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    *stored_key = Some(key);
-
-    Ok(settings)
-}
-
-#[tauri::command]
-pub fn lock_ai_settings(
-    state: State<'_, AIEncryptionState>,
-) -> Result<(), String> {
-    let mut stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    *stored_key = None;
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn is_ai_unlocked(
-    state: State<'_, AIEncryptionState>,
-) -> Result<bool, String> {
-    let stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    Ok(stored_key.is_some())
-}
-
-#[tauri::command]
-pub fn save_ai_settings(
-    app: AppHandle,
-    state: State<'_, AIEncryptionState>,
-    provider: String,
-    api_key: String,
-    model: Option<String>,
-    custom_url: Option<String>,
-) -> Result<(), String> {
-    if provider.trim().is_empty() {
-        return Err("Please select an AI provider.".into());
-    }
-
-    if api_key.trim().is_empty() {
-        return Err("API key cannot be empty.".into());
-    }
-
-    let stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    let key = stored_key
-        .as_ref()
-        .ok_or("AI settings are locked.")?;
-
-    let path = settings_path(&app)?;
-
-    if !path.exists() {
-        return Err("AI encryption has not been initialized.".into());
-    }
-
-    let encrypted_file = read_encrypted_settings(&app)?;
-
-    let settings = AISettings {
-        provider: provider.trim().to_string(),
-        model: model.unwrap_or_default(),
-        custom_url: custom_url.unwrap_or_default(),
-        api_key: api_key.trim().to_string(),
-    };
-
-    let encrypted = encrypt_settings(
-        &settings,
-        &**key,
-        encrypted_file.salt,
-    )?;
-
-    write_encrypted_settings(&app, &encrypted)?;
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn get_ai_settings(
-    app: AppHandle,
-    state: State<'_, AIEncryptionState>,
-) -> Result<Option<AISettings>, String> {
-    let stored_key = state
-        .key
-        .lock()
-        .map_err(|e| format!("Security state error: {e}"))?;
-
-    let key = match stored_key.as_ref() {
-        Some(key) => key,
-        None => return Ok(None),
-    };
-
-    let path = settings_path(&app)?;
-
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let encrypted = read_encrypted_settings(&app)?;
-
-    let settings = decrypt_settings(&encrypted, &**key)?;
-
-    Ok(Some(settings))
 }
